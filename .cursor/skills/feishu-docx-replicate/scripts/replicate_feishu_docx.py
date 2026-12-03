@@ -1046,13 +1046,122 @@ def write_output(document: dict, markdown: str, stats: dict, out_dir: Path, imag
     return report
 
 
-def replicate(url: str, out_dir: Path, cookie_file: str = "", sleep_seconds: float = 0.15) -> dict:
+def cdp_call(ws_url: str, method: str, params: Optional[dict] = None, timeout: float = 20.0) -> dict:
+    try:
+        import websocket
+    except ImportError as error:
+        raise DocFetchError("缺少 websocket-client，无法附着 Chrome。先安装：python3 -m pip install websocket-client") from error
+    payload = {"id": 1, "method": method, "params": params or {}}
+    socket = websocket.create_connection(ws_url, timeout=timeout)
+    try:
+        socket.send(json.dumps(payload))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            message = json.loads(socket.recv())
+            if message.get("id") != 1:
+                continue
+            if "error" in message:
+                raise DocFetchError(f"Chrome CDP 调用失败: {message['error']}")
+            return message.get("result") or {}
+    finally:
+        socket.close()
+    raise DocFetchError("Chrome CDP 没有返回结果。")
+
+
+def load_cookie_jar_from_cdp(cdp_http: str, host: str, secure: bool) -> http.cookiejar.CookieJar:
+    base = cdp_http.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/json/version", timeout=5) as response:
+            version = json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        raise DocFetchError(
+            "连不上 Chrome 调试端口。请先在已登录飞书的 Chrome 上开启远程调试，例如 "
+            "--remote-debugging-port=9222。"
+        ) from error
+    ws_url = version.get("webSocketDebuggerUrl")
+    if not ws_url:
+        raise DocFetchError("Chrome 调试端口没有 webSocketDebuggerUrl。")
+    result = cdp_call(ws_url, "Storage.getCookies")
+    cookies = result.get("cookies") or []
+    jar = http.cookiejar.CookieJar(policy=PermissivePolicy())
+    matched = 0
+    for item in cookies:
+        domain = str(item.get("domain") or "")
+        name = str(item.get("name") or "")
+        value = str(item.get("value") or "")
+        if not name:
+            continue
+        if host not in domain.lstrip(".") and domain.lstrip(".") not in host and "feishu" not in domain and "lark" not in domain:
+            continue
+        jar.set_cookie(
+            _cookie(
+                name,
+                value,
+                domain or host,
+                bool(item.get("secure", secure)),
+            )
+        )
+        matched += 1
+    if matched == 0:
+        raise LoginRequired(
+            "Chrome 里还没有这篇文档可用的登录态。请先在该浏览器打开并登录飞书，再重试。"
+        )
+    return jar
+
+
+def load_blocks_document(path: str) -> dict:
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+        raise DocFetchError(f"找不到 blocks 文件: {file_path}")
+    try:
+        document = json.loads(file_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise DocFetchError("blocks JSON 解析失败。") from error
+    if not isinstance(document, dict) or "block_map" not in document:
+        raise DocFetchError("blocks JSON 里没有 block_map。")
+    document.setdefault("block_sequence", list(document["block_map"]))
+    document.setdefault("page_count", 1)
+    document.setdefault("source_url", "")
+    document.setdefault("doc_token", document.get("doc_id") or "")
+    document.setdefault("incomplete_fetch", False)
+    document.setdefault("warnings", [])
+    return document
+
+
+def replicate(
+    url: str = "",
+    out_dir: Path = Path("output"),
+    cookie_file: str = "",
+    cdp: str = "",
+    from_blocks: str = "",
+    sleep_seconds: float = 0.15,
+) -> dict:
+    if from_blocks:
+        document = load_blocks_document(from_blocks)
+        info = parse_doc_url(url or document.get("source_url") or "https://feishu.cn/docx/unknown")
+        if not document.get("source_url"):
+            document["source_url"] = info["url"]
+        if not document.get("doc_token"):
+            document["doc_token"] = info["token"]
+        jar = http.cookiejar.CookieJar()
+        if cdp:
+            jar = load_cookie_jar_from_cdp(cdp, info["host"], info["secure"])
+        elif cookie_file:
+            jar = load_cookie_jar(cookie_file, info["host"], info["secure"])
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        image_names = download_images(opener, jar, info, document, out_dir / "assets") if list(jar) else {}
+        markdown, stats = render_document(document, image_names)
+        return write_output(document, markdown, stats, out_dir, image_names)
+
+    if not url:
+        raise DocFetchError("请提供文档链接，或使用 --from-blocks。")
     info = parse_doc_url(url)
-    jar = (
-        load_cookie_jar(cookie_file, info["host"], info["secure"])
-        if cookie_file
-        else http.cookiejar.CookieJar()
-    )
+    if cdp:
+        jar = load_cookie_jar_from_cdp(cdp, info["host"], info["secure"])
+    elif cookie_file:
+        jar = load_cookie_jar(cookie_file, info["host"], info["secure"])
+    else:
+        jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     document = fetch_document(opener, jar, info, sleep_seconds)
     assets = out_dir / "assets"
@@ -1063,15 +1172,31 @@ def replicate(url: str, out_dir: Path, cookie_file: str = "", sleep_seconds: flo
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="把飞书新版文档复刻成本地 Markdown。")
-    parser.add_argument("url", help="docx 或 wiki 链接")
+    parser.add_argument("url", nargs="?", default="", help="docx 或 wiki 链接")
     parser.add_argument("--out", default="", help="输出目录，默认 output/<token>")
     parser.add_argument("--cookie-file", default=os.environ.get("FEISHU_COOKIE_FILE", ""))
+    parser.add_argument("--cdp", default=os.environ.get("FEISHU_CDP", ""), help="已登录 Chrome 的调试地址，例如 http://127.0.0.1:9222")
+    parser.add_argument("--from-blocks", default="", help="已有 blocks.json 时只做 Markdown 转换")
     parser.add_argument("--sleep", type=float, default=0.15, help="分页请求间隔秒数")
     args = parser.parse_args(argv)
     try:
-        info = parse_doc_url(args.url)
-        out_dir = Path(args.out) if args.out else Path("output") / info["token"]
-        report = replicate(args.url, out_dir, cookie_file=args.cookie_file, sleep_seconds=args.sleep)
+        if not args.url and not args.from_blocks:
+            raise DocFetchError("请提供文档链接，或使用 --from-blocks。")
+        if args.from_blocks and not args.url:
+            document = load_blocks_document(args.from_blocks)
+            token = document.get("doc_token") or document.get("doc_id") or "document"
+            out_dir = Path(args.out) if args.out else Path("output") / str(token)
+        else:
+            info = parse_doc_url(args.url)
+            out_dir = Path(args.out) if args.out else Path("output") / info["token"]
+        report = replicate(
+            args.url,
+            out_dir,
+            cookie_file=args.cookie_file,
+            cdp=args.cdp,
+            from_blocks=args.from_blocks,
+            sleep_seconds=args.sleep,
+        )
     except LoginRequired as error:
         print(str(error), file=sys.stderr)
         return 2

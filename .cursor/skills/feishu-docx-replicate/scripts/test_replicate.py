@@ -284,6 +284,45 @@ class ReplicateTest(unittest.TestCase):
         self.assertEqual(info["host"], "horizonrobotics.feishu.cn")
         self.assertTrue(info["secure"])
 
+    def test_from_blocks_skips_network(self):
+        out = Path(self.id().replace(".", "_") + "-from-blocks")
+        blocks = out / "blocks.json"
+        out.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "source_url": f"{self.origin}/docx/FROM_BLOCKS",
+            "doc_token": "FROM_BLOCKS",
+            "page_count": 1,
+            "incomplete_fetch": False,
+            "block_map": {
+                "page": {
+                    "id": "page",
+                    "data": {
+                        "type": "page",
+                        "children": ["h1"],
+                        "text": {
+                            "initialAttributedTexts": {"text": {"0": "离线标题"}, "attribs": {"0": ""}}
+                        },
+                    },
+                },
+                "h1": text_block("h1", "heading1", "离线章节", "page"),
+            },
+            "block_sequence": ["page", "h1"],
+        }
+        blocks.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        try:
+            report = replica.replicate(from_blocks=str(blocks), out_dir=out)
+            markdown = (out / "document.md").read_text(encoding="utf-8")
+            self.assertIn("# 离线标题", markdown)
+            self.assertIn("# 离线章节", markdown)
+            self.assertFalse(report["incomplete"])
+        finally:
+            if out.exists():
+                for path in sorted(out.rglob("*"), reverse=True):
+                    if path.is_file():
+                        path.unlink()
+                    else:
+                        path.rmdir()
+
     def test_inline_utf16_and_link(self):
         nodes = replica.decode_text(
             {

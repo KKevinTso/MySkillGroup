@@ -18,7 +18,15 @@ description: 把用户指定的飞书或 Lark 云文档链接完整复刻成本�
 
 ## 做法
 
-在仓库根目录运行：
+优先走「浏览器已登录」路径，不要先要 Cookie 文件。
+
+1. 用户先在浏览器里登录飞书，并确认能打开目标文档。
+2. 助手跳过登录：不要输入账号密码，不要向用户索要 Cookie，不要把 Cookie 打进对话或日志。
+3. 用已登录的浏览器打开文档链接。若仍停在登录页，停下来等用户登好再说一声。
+4. 在页面上下文里拉取 `client_vars`（带上页面自身凭证），或对本地 Chrome 调试端口用 `--cdp` 静默复用会话后跑脚本。
+5. 把结果写成 Markdown。
+
+公开文档可以直接跑：
 
 ```bash
 python3 .cursor/skills/feishu-docx-replicate/scripts/replicate_feishu_docx.py \
@@ -26,18 +34,26 @@ python3 .cursor/skills/feishu-docx-replicate/scripts/replicate_feishu_docx.py \
   --out output/<token>
 ```
 
-需要登录时加上用户自己放在本地的 Cookie 文件。路径可以用环境变量，避免写进 shell 历史以外的地方；Cookie 的内容永远不要出现在参数里：
+用户已在本机 Chrome 登录，且开了远程调试时：
 
 ```bash
 python3 .cursor/skills/feishu-docx-replicate/scripts/replicate_feishu_docx.py \
   'https://<租户>.feishu.cn/docx/<token>' \
-  --cookie-file "$FEISHU_COOKIE_FILE" \
+  --cdp http://127.0.0.1:9222 \
+  --out output/<token>
+```
+
+浏览器侧已经存好 `blocks.json` 时，只做转换：
+
+```bash
+python3 .cursor/skills/feishu-docx-replicate/scripts/replicate_feishu_docx.py \
+  --from-blocks output/<token>/blocks.json \
   --out output/<token>
 ```
 
 脚本会：
 
-1. 打开文档页。公开文档用访客会话；内部文档用 Cookie 文件里的登录态。
+1. 打开文档页，或附着到已登录浏览器会话。
 2. 知识库链接先换成真实文档 token。
 3. 拉取 `client_vars`，按 cursor 翻页，再把 `skip_blocks` 里的表格单元格补齐。
 4. 按块树写成一篇 Markdown。图片能预览就存到 `assets/`，不能预览就留下说明。
@@ -55,19 +71,20 @@ output/<token>/
 
 `output/` 已在仓库 `.gitignore` 里。不要把复刻结果、Cookie 或文档 HTML 提交上去。
 
-## 登录态怎么准备
+## 登录态
 
-脚本返回退出码 2 时，当前环境没有能看这篇文档的登录态。请用户在已经登录、并且能打开这篇文档的浏览器里自己导出 Cookie，保存成本地文件，然后只告诉你文件路径。
+默认假设用户会提前在浏览器里登好飞书。助手先跳过登录步骤。
 
-文件可以是下面任意一种：
+只有在没有可用浏览器会话、又必须无人值守跑脚本时，才使用本地 Cookie 文件：
 
-- 一行请求头里的 Cookie 串：`name=value; name2=value2`
-- Netscape `cookies.txt`
-- JSON 数组：`[{"name":"...","value":"..."}]`
+```bash
+python3 .cursor/skills/feishu-docx-replicate/scripts/replicate_feishu_docx.py \
+  'https://<租户>.feishu.cn/docx/<token>' \
+  --cookie-file "$FEISHU_COOKIE_FILE" \
+  --out output/<token>
+```
 
-Chrome 的取法：打开这篇文档，开发者工具 Network 里选中任意一条发往该租户域名的请求，把请求头 `Cookie` 的值存进本地文件。不要把这行内容发给助手。这份文件等同于登录凭证，用完可以删掉。
-
-拿到路径之后重新运行脚本，不要改去调用导出接口。
+Cookie 只从文件读取，内容永远不要出现在参数、对话或提交记录里。文件用完可以删。
 
 ## 交付前检查
 
@@ -81,4 +98,6 @@ Chrome 的取法：打开这篇文档，开发者工具 Network 里选中任意�
 
 ## 示例
 
-地平线这篇文档没有访客权限。未带 Cookie 时，打开 `https://horizonrobotics.feishu.cn/docx/KBJbdL4GIopB4JxAwm4cYuCqnKf` 会跳到飞书登录页，脚本应退出码 2。带上能打开它的账号 Cookie 之后，才会写出 `document.md`。
+地平线这篇文档没有访客权限：`https://horizonrobotics.feishu.cn/docx/KBJbdL4GIopB4JxAwm4cYuCqnKf`。
+
+用户会先在浏览器登录飞书时：助手跳过登录，等文档页真正打开后再抓 `client_vars`。若仍停在 `accounts.feishu.cn` 登录页，不要自己登，等用户扫码或登录完成后再继续。
